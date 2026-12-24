@@ -1,6 +1,6 @@
 // Service worker: keeps the app's own files on the phone so it opens offline.
 // Data is never cached here; app.js keeps its own copy in local storage.
-const CACHE = 'home-kitchen-v3';
+const CACHE = 'home-kitchen-v4';
 const SHELL = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest',
   './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 

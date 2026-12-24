@@ -77,8 +77,8 @@ async function busy(btn, fn) {
 const FEATURES = [
   { icon: '🥫', name: 'At home', href: '#pantry' },
   { icon: '🏷️', name: 'Products', href: '#products' },
-  { icon: '🛒', name: 'Shopping list', phase: 3 },
-  { icon: '💰', name: 'Money', phase: 3 },
+  { icon: '🛒', name: 'Shopping list', href: '#shop' },
+  { icon: '💰', name: 'Money', href: '#money' },
   { icon: '🍲', name: 'Meals', phase: 4 },
   { icon: '📅', name: 'Meal prep', phase: 5 },
   { icon: '🥗', name: 'Health', phase: 7 }
@@ -100,10 +100,18 @@ function renderHome() {
     ${connected && (expiring || low) ? `<a href="#pantry" class="banner link">${expiring ? `⏰ ${expiring} item${expiring > 1 ? 's' : ''} expiring within 3 days. ` : ''}${low ? `📉 ${low} item${low > 1 ? 's' : ''} running low.` : ''}</a>` : ''}
     <div class="tiles">
       ${FEATURES.map((f) => f.href && connected
-        ? `<a class="tile" href="${f.href}"><span class="icon" aria-hidden="true">${f.icon}</span><span class="name">${esc(f.name)}</span><span class="soon">${f.href === '#pantry' ? inv.length + ' items' : (d.Products || []).length + ' products'}</span></a>`
+        ? `<a class="tile" href="${f.href}"><span class="icon" aria-hidden="true">${f.icon}</span><span class="name">${esc(f.name)}</span><span class="soon">${tileInfo(f.href, d)}</span></a>`
         : `<div class="tile disabled" aria-disabled="true"><span class="icon" aria-hidden="true">${f.icon}</span><span class="name">${esc(f.name)}</span><span class="soon">${f.phase ? 'Coming in phase ' + f.phase : 'Connect first'}</span></div>`).join('')}
     </div>`;
   if (connected && navigator.onLine) refreshData().then(() => { if (currentPage() === 'home') renderHome(); }).catch(() => {});
+}
+
+function tileInfo(href, d) {
+  if (href === '#pantry') return (d.Inventory || []).length + ' items';
+  if (href === '#products') return (d.Products || []).length + ' products';
+  if (href === '#shop') { const n = (d.ShoppingList || []).length; return n ? n + ' to buy' : 'List is empty'; }
+  if (href === '#money') return money(monthTotal(d, monthKey(new Date()))) + ' this month';
+  return '';
 }
 
 // ===================== At home (inventory) =====================
@@ -200,7 +208,8 @@ function renderPantryForm(id) {
         <div><label for="low">Low when at or below</label><input id="low" type="number" inputmode="decimal" min="0" step="any" placeholder="optional" value="${esc(item?.lowStockAt ?? '')}"></div>
       </div>
       <button type="submit">${item ? 'Save' : 'Add'}</button>
-      ${item ? `<button type="button" class="danger" id="del">Delete from home</button>
+      ${item ? `<button type="button" class="secondary" id="toList">Add to shopping list</button>
+                <button type="button" class="danger" id="del">Delete from home</button>
                 <a class="btn secondary" href="#products/${esc(p?.id)}">Edit product details</a>` : ''}
     </form>`;
 
@@ -247,6 +256,10 @@ function renderPantryForm(id) {
     if (!confirmTwice(del, 'Tap again to delete')) return;
     busy(del, async () => { await mutate('remove', 'Inventory', { id: item.id }); toast('Deleted'); location.hash = '#pantry'; });
   });
+  const toList = document.getElementById('toList');
+  if (toList) toList.addEventListener('click', () => busy(toList, async () => {
+    await addToList(item.productId, 1, item.unit, 'manual'); toast(`${p?.name} added to the shopping list`);
+  }));
 }
 
 // Two-tap delete instead of a pop-up dialog.
@@ -453,11 +466,14 @@ document.addEventListener('click', async (e) => {
 const currentPage = () => (location.hash || '#home').slice(1).split('/')[0];
 function route() {
   const [page, sub] = (location.hash || '#home').slice(1).split('/');
-  const needsConnection = ['pantry', 'products'].includes(page);
+  const needsConnection = ['pantry', 'products', 'shop', 'checkout', 'money'].includes(page);
   if (needsConnection && !config().key) { location.hash = '#setup'; return; }
   if (page === 'setup') renderSetup();
   else if (page === 'pantry') sub ? renderPantryForm(sub === 'new' ? null : sub) : renderPantry();
   else if (page === 'products') sub ? renderProductForm(sub === 'new' ? null : sub) : renderProducts();
+  else if (page === 'shop') sub ? renderShopForm(sub === 'new' ? null : sub) : renderShop();
+  else if (page === 'checkout') renderCheckout(null);
+  else if (page === 'money') sub === 'new' ? renderCheckout('manual') : sub ? renderPurchaseForm(sub) : renderMoney();
   else renderHome();
   showNet();
   window.scrollTo(0, 0);
@@ -468,3 +484,355 @@ window.addEventListener('offline', showNet);
 route();
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+
+// ===================== Shopping list =====================
+const isLow = (i) => i.quantity === 0 || (i.lowStockAt !== null && i.lowStockAt !== undefined && i.quantity <= i.lowStockAt);
+
+// Add a product to the list, or raise its quantity if it's already there.
+async function addToList(productId, quantity, unit, reason, note) {
+  const existing = (db().ShoppingList || []).find((r) => r.productId === productId && !r.bought);
+  if (existing) return mutate('update', 'ShoppingList', { id: existing.id, data: { quantity: (existing.quantity || 0) + Number(quantity || 1) } });
+  return mutate('add', 'ShoppingList', { data: { productId, quantity: quantity || 1, unit: unit || byId('Products', productId)?.unit || 'unit', reason, note: note || '', bought: false } });
+}
+
+function lowSuggestions() {
+  const d = db();
+  const onList = new Set((d.ShoppingList || []).map((r) => r.productId));
+  const seen = new Set();
+  return (d.Inventory || []).filter((i) => isLow(i) && !onList.has(i.productId) && byId('Products', i.productId) && !seen.has(i.productId) && seen.add(i.productId));
+}
+
+function renderShop() {
+  const d = db();
+  const rows = (d.ShoppingList || []).map((r) => ({ ...r, p: byId('Products', r.productId) })).filter((r) => r.p);
+  const sortFn = (a, b) => (a.p.priority === 'optional') - (b.p.priority === 'optional') || (a.p.foodGroup || 'zz').localeCompare(b.p.foodGroup || 'zz') || a.p.name.localeCompare(b.p.name);
+  const toBuy = rows.filter((r) => !r.bought).sort(sortFn);
+  const inCart = rows.filter((r) => r.bought).sort(sortFn);
+  const low = lowSuggestions();
+  $view().innerHTML = `
+    <div class="row-between"><h1>Shopping list</h1><a href="#shop/new" class="btn small">+ Add</a></div>
+    ${low.length ? `<button class="secondary wide" id="addLow">Add ${low.length} low or used-up item${low.length > 1 ? 's' : ''} from home</button>` : ''}
+    ${toBuy.length ? `<h2>To buy</h2><div class="list">${toBuy.map(shopRow).join('')}</div>` : ''}
+    ${inCart.length ? `<h2>In the cart</h2><div class="list">${inCart.map(shopRow).join('')}</div>` : ''}
+    ${!rows.length ? '<div class="empty">The list is empty. Tap <b>+ Add</b>, or add low items from home.</div>' : ''}
+    ${inCart.length ? `<div class="sticky-bottom"><a href="#checkout" class="btn wide">Finish shopping (${inCart.length} in cart)</a></div>` : ''}`;
+
+  const addLow = document.getElementById('addLow');
+  if (addLow) addLow.addEventListener('click', () => busy(addLow, async () => {
+    for (const i of low) {
+      const want = i.lowStockAt ? Math.max(1, i.lowStockAt * 2 - i.quantity) : 1;
+      await mutate('add', 'ShoppingList', { data: { productId: i.productId, quantity: want, unit: i.unit, reason: 'low stock', bought: false } });
+    }
+    toast(`Added ${low.length} item${low.length > 1 ? 's' : ''}`); renderShop();
+  }));
+  $view().querySelectorAll('[data-tick]').forEach((cb) => cb.addEventListener('change', async () => {
+    const id = cb.dataset.tick;
+    try { await mutate('update', 'ShoppingList', { id, data: { bought: cb.checked } }); renderShop(); }
+    catch (err) { cb.checked = !cb.checked; toast(err.message, true); }
+  }));
+}
+
+function shopRow(r) {
+  return `
+    <div class="item${r.bought ? ' done' : ''}">
+      <input type="checkbox" class="tick" data-tick="${esc(r.id)}"${r.bought ? ' checked' : ''} aria-label="In the cart">
+      <a class="item-main plain" href="#shop/${esc(r.id)}">
+        <div class="item-name" dir="auto">${esc(r.p.name)}</div>
+        <div class="item-meta">${kosherBadge(r.p)} ${r.p.priority === 'optional' ? '<span class="tag">Optional</span>' : ''} ${r.reason === 'low stock' ? '<span class="tag warn">Low at home</span>' : ''} ${r.note ? `<span class="tag" dir="auto">${esc(r.note)}</span>` : ''}</div>
+      </a>
+      <span class="qty">${fmtQty(r.quantity)} <small>${esc(r.unit || '')}</small></span>
+    </div>`;
+}
+
+function renderShopForm(id) {
+  const d = db();
+  const row = id ? (d.ShoppingList || []).find((r) => r.id === id) : null;
+  if (id && !row) { location.hash = '#shop'; return; }
+  const p = row ? byId('Products', row.productId) : null;
+  const products = [...(d.Products || [])].sort((a, b) => a.name.localeCompare(b.name));
+  $view().innerHTML = `
+    <a href="#shop" class="back">‹ Shopping list</a>
+    <h1>${row ? 'Edit list item' : 'Add to list'}</h1>
+    <form id="f" class="card">
+      <label for="prod">Product</label>
+      ${row ? `<div class="readonly" dir="auto">${esc(p?.name)} ${kosherBadge(p)}</div>` : productPicker(products)}
+      <div class="grid2">
+        <div><label for="qty">Quantity</label><input id="qty" type="number" inputmode="decimal" min="0" step="any" value="${esc(row ? fmtQty(row.quantity) : '1')}" required></div>
+        <div><label for="unit">Unit</label><select id="unit">${options(UNITS, row?.unit || 'unit')}</select></div>
+      </div>
+      <label for="note">Note</label>
+      <input id="note" placeholder="optional, e.g. the big pack" value="${esc(row?.note || '')}" dir="auto">
+      <button type="submit">${row ? 'Save' : 'Add to list'}</button>
+      ${row ? '<button type="button" class="danger" id="del">Remove from list</button>' : ''}
+    </form>`;
+  const pick = row ? null : wireProductPicker(products);
+  document.getElementById('f').addEventListener('submit', (e) => {
+    e.preventDefault();
+    busy(e.target.querySelector('button[type=submit]'), async () => {
+      const data = { quantity: document.getElementById('qty').value, unit: document.getElementById('unit').value, note: document.getElementById('note').value.trim() };
+      if (row) await mutate('update', 'ShoppingList', { id: row.id, data });
+      else { const prod = await pick.resolve(data.unit); await addToList(prod.id, data.quantity, data.unit, 'manual', data.note); }
+      toast('Saved'); location.hash = '#shop';
+    });
+  });
+  const del = document.getElementById('del');
+  if (del) del.addEventListener('click', () => busy(del, async () => { await mutate('remove', 'ShoppingList', { id: row.id }); toast('Removed'); location.hash = '#shop'; }));
+}
+
+// Product picker: choose an existing product or create a new one on the spot.
+function productPicker(products) {
+  return `
+    <input id="prod" list="prodlist" placeholder="Start typing, e.g. Milk" autocomplete="off" dir="auto" required>
+    <datalist id="prodlist">${products.map((x) => `<option value="${esc(x.name)}"></option>`).join('')}</datalist>
+    <p class="hint" id="prodhint">Pick a product, or type a new name to create it.</p>
+    <div id="newprod" hidden>${productFields({})}</div>`;
+}
+function wireProductPicker(products) {
+  const find = (name) => products.find((x) => x.name.trim().toLowerCase() === name.trim().toLowerCase());
+  const prodEl = document.getElementById('prod');
+  prodEl.addEventListener('input', () => {
+    const match = find(prodEl.value); const isNew = prodEl.value.trim() && !match;
+    document.getElementById('newprod').hidden = !isNew;
+    document.getElementById('prodhint').innerHTML = match ? `Found: ${kosherBadge(match)}` : isNew ? 'New product. Fill in its kosher type below.' : 'Pick a product, or type a new name to create it.';
+    const unitEl = document.getElementById('unit'); if (match?.unit && unitEl) unitEl.value = match.unit;
+  });
+  wireProductFields($view());
+  return {
+    async resolve(unit) {
+      const name = prodEl.value.trim();
+      return find(name) || mutate('add', 'Products', { data: { ...readProductFields($view()), name, unit } });
+    }
+  };
+}
+
+// ===================== Finish shopping / add a purchase =====================
+function storeOptions() {
+  const chains = String(db().settings?.storeChains || 'Shufersal,Rami Levy').split(',').map((x) => x.trim()).filter(Boolean);
+  return [...chains, 'Other'];
+}
+
+function renderCheckout(mode) {
+  const d = db();
+  const manual = mode === 'manual';
+  const cart = manual ? [] : (d.ShoppingList || []).filter((r) => r.bought).map((r) => ({ ...r, p: byId('Products', r.productId) })).filter((r) => r.p);
+  if (!manual && !cart.length) { location.hash = '#shop'; return; }
+  const products = [...(d.Products || [])].sort((a, b) => a.name.localeCompare(b.name));
+  const last = lastStore();
+  $view().innerHTML = `
+    <a href="${manual ? '#money' : '#shop'}" class="back">‹ ${manual ? 'Money' : 'Shopping list'}</a>
+    <h1>${manual ? 'Add a purchase' : 'Finish shopping'}</h1>
+    <form id="f">
+      <div class="card">
+        <div class="grid2">
+          <div><label for="store">Store</label><select id="store">${options(storeOptions(), last)}</select></div>
+          <div><label for="date">Date</label><input id="date" type="date" value="${todayStr()}" required></div>
+        </div>
+      </div>
+      ${manual ? `
+        <div class="card">
+          <label for="prod">Product</label>${productPicker(products)}
+          <div class="grid2">
+            <div><label for="qty">Quantity</label><input id="qty" type="number" inputmode="decimal" min="0" step="any" value="1" required></div>
+            <div><label for="unit">Unit</label><select id="unit">${options(UNITS, 'unit')}</select></div>
+          </div>
+          <label for="price">Price paid (₪, total for this line)</label>
+          <input id="price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="e.g. 12.90">
+          <label class="check"><input type="checkbox" id="home" checked> Also add it to At home</label>
+        </div>` : `
+        <p class="muted">Enter what each line cost in total. Leave a price empty if you don't know it.</p>
+        <div class="list">${cart.map((r) => `
+          <div class="item col">
+            <div class="item-name" dir="auto">${esc(r.p.name)} ${kosherBadge(r.p)}</div>
+            <div class="grid3">
+              <label>Qty<input type="number" inputmode="decimal" min="0" step="any" data-qty="${esc(r.id)}" value="${esc(fmtQty(r.quantity))}"></label>
+              <label>Unit<select data-unit="${esc(r.id)}">${options(UNITS, r.unit || r.p.unit || 'unit')}</select></label>
+              <label>₪ total<input type="number" inputmode="decimal" min="0" step="0.01" data-price="${esc(r.id)}" placeholder="${esc(lastPrice(r.productId) ?? '')}"></label>
+            </div>
+          </div>`).join('')}
+        </div>
+        <div class="card total">Total: <b id="total">₪0.00</b></div>`}
+      <button type="submit" class="wide">Save${manual ? '' : ' and update At home'}</button>
+    </form>`;
+
+  const pick = manual ? wireProductPicker(products) : null;
+  const totalEl = document.getElementById('total');
+  if (totalEl) $view().addEventListener('input', () => {
+    const t = [...$view().querySelectorAll('[data-price]')].reduce((s, el) => s + (Number(el.value) || 0), 0);
+    totalEl.textContent = money(t);
+  });
+
+  document.getElementById('f').addEventListener('submit', (e) => {
+    e.preventDefault();
+    busy(e.target.querySelector('button[type=submit]'), async () => {
+      const store = document.getElementById('store').value, date = document.getElementById('date').value;
+      let items;
+      if (manual) {
+        const unit = document.getElementById('unit').value;
+        const prod = await pick.resolve(unit);
+        const price = document.getElementById('price').value;
+        items = [{ productId: prod.id, quantity: document.getElementById('qty').value, unit, pricePaid: price === '' ? '' : price, addToHome: document.getElementById('home').checked }];
+      } else {
+        items = cart.map((r) => {
+          const price = $view().querySelector(`[data-price="${CSS.escape(r.id)}"]`).value;
+          return { listId: r.id, productId: r.productId, quantity: $view().querySelector(`[data-qty="${CSS.escape(r.id)}"]`).value,
+            unit: $view().querySelector(`[data-unit="${CSS.escape(r.id)}"]`).value, pricePaid: price === '' ? '' : price, addToHome: true };
+        });
+      }
+      const all = await api('checkout', { store, date, items });
+      saveDb(all);
+      toast(manual ? 'Purchase saved' : 'Saved! At home and Money are updated.');
+      location.hash = '#money';
+    });
+  });
+}
+
+function lastStore() {
+  const ps = [...(db().Purchases || [])].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  return ps[0]?.store || storeOptions()[0];
+}
+function lastPrice(productId) {
+  const ps = (db().Purchases || []).filter((x) => x.productId === productId && x.pricePaid !== null).sort((a, b) => b.date.localeCompare(a.date));
+  return ps[0] ? 'last ' + ps[0].pricePaid : null;
+}
+
+// ===================== Money =====================
+const money = (n) => '₪' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const moneyShort = (n) => '₪' + Math.round(Number(n) || 0).toLocaleString('en-US');
+const monthKey = (dt) => dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0');
+const monthName = (key, short) => new Date(key + '-01T00:00:00').toLocaleString('en-US', short ? { month: 'short' } : { month: 'long', year: 'numeric' });
+const shiftMonth = (key, n) => { const [y, m] = key.split('-').map(Number); return monthKey(new Date(y, m - 1 + n, 1)); };
+const inMonth = (d, key) => (d.Purchases || []).filter((p) => (p.date || '').startsWith(key));
+const monthTotal = (d, key) => inMonth(d, key).reduce((s, p) => s + (p.pricePaid || 0), 0);
+let moneyMonth = monthKey(new Date());
+
+function renderMoney() {
+  const d = db();
+  const key = moneyMonth;
+  const rows = inMonth(d, key).map((x) => ({ ...x, p: byId('Products', x.productId) }));
+  const total = rows.reduce((s, x) => s + (x.pricePaid || 0), 0);
+  const essential = rows.filter((x) => x.priority !== 'optional').reduce((s, x) => s + (x.pricePaid || 0), 0);
+  const optional = total - essential;
+  const budget = Number(d.settings?.monthlyBudget) || 0;
+  const noPrice = rows.filter((x) => x.pricePaid === null).length;
+
+  // last 6 months, oldest first
+  const months = [...Array(6)].map((_, i) => shiftMonth(key, i - 5));
+  const series = months.map((m) => ({ m, v: monthTotal(d, m) }));
+  const maxV = Math.max(...series.map((s) => s.v), 1);
+
+  const byStore = {};
+  rows.forEach((x) => { const k = x.store || 'Unknown'; byStore[k] = (byStore[k] || 0) + (x.pricePaid || 0); });
+  const storeRows = Object.entries(byStore).sort((a, b) => b[1] - a[1]);
+  const byGroup = {};
+  rows.forEach((x) => { const k = x.p?.foodGroup || 'Other'; byGroup[k] = (byGroup[k] || 0) + (x.pricePaid || 0); });
+  const groupRows = Object.entries(byGroup).sort((a, b) => b[1] - a[1]);
+
+  const pct = (v) => (total ? Math.round((v / total) * 100) : 0);
+  const days = [...new Set(rows.map((x) => x.date))].sort().reverse();
+
+  $view().innerHTML = `
+    <div class="row-between"><h1>Money</h1><a href="#money/new" class="btn small">+ Purchase</a></div>
+    <div class="monthnav">
+      <button class="secondary" id="prev" aria-label="Previous month">‹</button>
+      <span>${esc(monthName(key))}</span>
+      <button class="secondary" id="next" aria-label="Next month"${key >= monthKey(new Date()) ? ' disabled' : ''}>›</button>
+    </div>
+
+    <div class="card viz">
+      <div class="hero-label">Spent on groceries</div>
+      <div class="hero">${money(total)}</div>
+      ${budget ? `
+        <div class="budget"><div class="budget-fill${total > budget ? ' over' : ''}" style="width:${Math.min(100, (total / budget) * 100)}%"></div></div>
+        <div class="muted small">${total > budget ? `⚠ ${money(total - budget)} over the ${moneyShort(budget)} budget` : `${money(budget - total)} left of ${moneyShort(budget)} budget`}</div>` : ''}
+      ${noPrice ? `<div class="muted small">${noPrice} item${noPrice > 1 ? 's' : ''} without a price ${noPrice > 1 ? 'are' : 'is'} not counted.</div>` : ''}
+    </div>
+
+    <h2>Essential vs optional</h2>
+    <div class="card viz">
+      ${total ? `
+      <div class="split" role="img" aria-label="Essential ${money(essential)}, optional ${money(optional)}">
+        ${essential ? `<div class="seg ess" style="flex:${essential}" title="Essential: ${money(essential)} (${pct(essential)}%)"></div>` : ''}
+        ${optional ? `<div class="seg opt" style="flex:${optional}" title="Optional: ${money(optional)} (${pct(optional)}%)"></div>` : ''}
+      </div>
+      <div class="legend">
+        <span><i class="sw ess"></i>Essential <b>${money(essential)}</b> · ${pct(essential)}%</span>
+        <span><i class="sw opt"></i>Optional <b>${money(optional)}</b> · ${pct(optional)}%</span>
+      </div>` : '<p class="muted">No purchases this month yet.</p>'}
+    </div>
+
+    <h2>Last 6 months</h2>
+    <div class="card viz">
+      <div class="bars" role="img" aria-label="Monthly totals">
+        ${series.map((s) => `
+          <button class="bar-col${s.m === key ? ' on' : ''}" data-month="${s.m}" title="${esc(monthName(s.m))}: ${money(s.v)}">
+            <span class="bar-val">${s.v ? moneyShort(s.v) : ''}</span>
+            <span class="bar" style="height:${(s.v / maxV) * 82}%"></span>
+            <span class="bar-lbl">${esc(monthName(s.m, true))}</span>
+          </button>`).join('')}
+      </div>
+    </div>
+
+    ${storeRows.length ? `<h2>By store</h2><div class="card viz">${hbars(storeRows)}</div>` : ''}
+    ${groupRows.length ? `<h2>By food group</h2><div class="card viz">${hbars(groupRows)}</div>` : ''}
+
+    <h2>Purchases</h2>
+    ${days.length ? days.map((day) => `
+      <div class="day-h">${esc(new Date(day + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }))}</div>
+      <div class="list">${rows.filter((x) => x.date === day).map((x) => `
+        <a class="item" href="#money/${esc(x.id)}">
+          <div class="item-main">
+            <div class="item-name" dir="auto">${esc(x.p?.name || 'Deleted product')}</div>
+            <div class="item-meta"><span class="tag">${esc(x.store || '')}</span> <span class="tag">${fmtQty(x.quantity)} ${esc(x.unit || '')}</span> ${x.priority === 'optional' ? '<span class="tag">Optional</span>' : ''}</div>
+          </div>
+          <span class="price">${x.pricePaid === null ? '<span class="muted">no price</span>' : money(x.pricePaid)}</span>
+        </a>`).join('')}</div>`).join('') : '<div class="empty">Nothing bought this month yet. Purchases appear here when you finish shopping.</div>'}`;
+
+  document.getElementById('prev').addEventListener('click', () => { moneyMonth = shiftMonth(key, -1); renderMoney(); });
+  document.getElementById('next').addEventListener('click', () => { moneyMonth = shiftMonth(key, 1); renderMoney(); });
+  $view().querySelectorAll('[data-month]').forEach((b) => b.addEventListener('click', () => { moneyMonth = b.dataset.month; renderMoney(); }));
+}
+
+function hbars(entries) {
+  const max = Math.max(...entries.map((e) => e[1]), 1);
+  return entries.map(([k, v]) => `
+    <div class="hbar" title="${esc(k)}: ${money(v)}">
+      <span class="hbar-lbl" dir="auto">${esc(k)}</span>
+      <span class="hbar-track"><span class="hbar-fill" style="width:${(v / max) * 100}%"></span></span>
+      <span class="hbar-val">${moneyShort(v)}</span>
+    </div>`).join('');
+}
+
+function renderPurchaseForm(id) {
+  const x = (db().Purchases || []).find((r) => r.id === id);
+  if (!x) { location.hash = '#money'; return; }
+  const p = byId('Products', x.productId);
+  $view().innerHTML = `
+    <a href="#money" class="back">‹ Money</a>
+    <h1>Edit purchase</h1>
+    <form id="f" class="card">
+      <div class="readonly" dir="auto">${esc(p?.name || 'Deleted product')} ${kosherBadge(p)}</div>
+      <div class="grid2">
+        <div><label for="store">Store</label><select id="store">${options([...new Set([...storeOptions(), x.store].filter(Boolean))], x.store)}</select></div>
+        <div><label for="date">Date</label><input id="date" type="date" value="${esc(x.date)}" required></div>
+      </div>
+      <div class="grid2">
+        <div><label for="qty">Quantity</label><input id="qty" type="number" inputmode="decimal" min="0" step="any" value="${esc(fmtQty(x.quantity))}"></div>
+        <div><label for="price">Price (₪)</label><input id="price" type="number" inputmode="decimal" min="0" step="0.01" value="${esc(x.pricePaid ?? '')}"></div>
+      </div>
+      <label for="prio">Counted as</label>
+      <select id="prio">${[['essential', 'Essential'], ['optional', 'Optional']].map(([v, t]) => `<option value="${v}"${(x.priority || 'essential') === v ? ' selected' : ''}>${t}</option>`).join('')}</select>
+      <p class="hint">Changing this purchase doesn't change At home.</p>
+      <button type="submit">Save</button>
+      <button type="button" class="danger" id="del">Delete purchase</button>
+    </form>`;
+  document.getElementById('f').addEventListener('submit', (e) => {
+    e.preventDefault();
+    busy(e.target.querySelector('button[type=submit]'), async () => {
+      await mutate('update', 'Purchases', { id, data: { store: document.getElementById('store').value, date: document.getElementById('date').value,
+        quantity: document.getElementById('qty').value, pricePaid: document.getElementById('price').value, priority: document.getElementById('prio').value } });
+      toast('Saved'); location.hash = '#money';
+    });
+  });
+  const del = document.getElementById('del');
+  del.addEventListener('click', () => { if (!confirmTwice(del, 'Tap again to delete')) return; busy(del, async () => { await mutate('remove', 'Purchases', { id }); toast('Deleted'); location.hash = '#money'; }); });
+}
