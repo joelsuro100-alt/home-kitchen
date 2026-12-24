@@ -1,4 +1,43 @@
-/* Home Kitchen phone app. Phase 2: everything is added and changed from the app. */
+/* ============================================================
+   Home Kitchen — phone app
+   ============================================================
+
+   ---------- CRASH & ERROR NOTES ----------
+   Log every crash here: date, symptom, cause, fix.
+
+   2026-12-24  White screen for connected user after the
+               Shopping/Money update; gear unresponsive.
+               Cause 1: route() ran mid-file, before the
+               money helpers (const money/monthTotal) were
+               defined -> TDZ crash in renderHome.
+               Fix: route() startup moved to end of file.
+               Cause 2: db() returned undefined when the
+               phone held old-format cache (no .data), so
+               d.settings threw. Fix: db() falls back to {}.
+               Safety net added: route() catches errors and
+               shows "Something went wrong" + message, and
+               logs the crash to localStorage 'crashLog'
+               (last 10, with time + page) instead of a
+               white screen. Check crashLog when debugging.
+
+   ---------- NOTES FOR MUSE ----------
+   - Before pushing any update, test THREE states, not one:
+     (1) fresh visitor, (2) connected user with data,
+     (3) connected user with OLD-format cache. Fresh-only
+     testing missed both 2026-12-24 crashes.
+   - route() must stay at the very END of this file; helpers
+     defined with const/let below it are not hoisted.
+   - db() and config() must always return objects, never
+     undefined, whatever is in localStorage.
+   - Dates from the sheet may not be strings: always
+     String(...).slice(0,10) before string methods.
+   - Every push: bump ?v=N in index.html AND the CACHE
+     name in sw.js, or phones keep the cached old files.
+   - Joel's data/connection live in localStorage + the
+     Google Sheet; never clear them to "fix" a crash.
+   - Repo: github.com/joelsuro100-alt/home-kitchen
+     Live: joelsuro100-alt.github.io/home-kitchen
+   ============================================================ */
 'use strict';
 
 // ===================== Saved on this phone =====================
@@ -466,6 +505,7 @@ document.addEventListener('click', async (e) => {
 const currentPage = () => (location.hash || '#home').slice(1).split('/')[0];
 function route() {
   try { routeInner(); } catch (err) {
+    try { const log = store.get('crashLog', []); log.push({ at: new Date().toISOString(), page: location.hash, message: err.message }); store.set('crashLog', log.slice(-10)); } catch {}
     $view().innerHTML = '<h1>Something went wrong</h1><p class="muted">' + esc(err.message) + '</p><a href="#setup" class="btn">Open Settings</a> <a href="#home" class="btn">Home</a>';
   }
 }
