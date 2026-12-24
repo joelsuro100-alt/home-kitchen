@@ -481,7 +481,6 @@ function route() {
 window.addEventListener('hashchange', route);
 window.addEventListener('online', showNet);
 window.addEventListener('offline', showNet);
-route();
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
@@ -836,3 +835,6 @@ function renderPurchaseForm(id) {
   const del = document.getElementById('del');
   del.addEventListener('click', () => { if (!confirmTwice(del, 'Tap again to delete')) return; busy(del, async () => { await mutate('remove', 'Purchases', { id }); toast('Deleted'); location.hash = '#money'; }); });
 }
+
+// Start only after every screen and helper above is defined.
+route();
