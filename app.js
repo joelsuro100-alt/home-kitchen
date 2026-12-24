@@ -47,7 +47,7 @@ const $view = () => document.getElementById('view');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const byId = (table, id) => (db()[table] || []).find((r) => r.id === id);
 const todayStr = () => new Date().toISOString().slice(0, 10);
-const daysUntil = (dateStr) => Math.round((new Date(dateStr + 'T00:00:00') - new Date(todayStr() + 'T00:00:00')) / 86400000);
+const daysUntil = (dateStr) => Math.round((new Date(String(dateStr).slice(0, 10) + 'T00:00:00') - new Date(todayStr() + 'T00:00:00')) / 86400000);
 const fmtQty = (n) => (n === null || n === undefined ? '' : Number.isInteger(n) ? String(n) : String(Math.round(n * 100) / 100));
 
 let toastTimer;
@@ -124,7 +124,7 @@ function renderPantry() {
     .map((i) => ({ ...i, p: byId('Products', i.productId) }))
     .filter((i) => i.p && (!q || i.p.name.toLowerCase().includes(q)))
     .filter((i) => pantryFilter.loc === 'All' || (i.location || 'Other') === pantryFilter.loc)
-    .sort((a, b) => (a.expiryDate || '9999').localeCompare(b.expiryDate || '9999') || a.p.name.localeCompare(b.p.name));
+    .sort((a, b) => String(a.expiryDate || '9999').localeCompare(String(b.expiryDate || '9999')) || a.p.name.localeCompare(b.p.name));
   const groups = LOCATIONS.map((loc) => ({ loc, items: items.filter((i) => (LOCATIONS.includes(i.location) ? i.location : 'Other') === loc) })).filter((g) => g.items.length);
 
   $view().innerHTML = `
@@ -465,6 +465,11 @@ document.addEventListener('click', async (e) => {
 // ===================== Routing =====================
 const currentPage = () => (location.hash || '#home').slice(1).split('/')[0];
 function route() {
+  try { routeInner(); } catch (err) {
+    $view().innerHTML = '<h1>Something went wrong</h1><p class="muted">' + esc(err.message) + '</p><a href="#setup" class="btn">Open Settings</a> <a href="#home" class="btn">Home</a>';
+  }
+}
+function routeInner() {
   const [page, sub] = (location.hash || '#home').slice(1).split('/');
   const needsConnection = ['pantry', 'products', 'shop', 'checkout', 'money'].includes(page);
   if (needsConnection && !config().key) { location.hash = '#setup'; return; }
@@ -686,11 +691,11 @@ function renderCheckout(mode) {
 }
 
 function lastStore() {
-  const ps = [...(db().Purchases || [])].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  const ps = [...(db().Purchases || [])].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   return ps[0]?.store || storeOptions()[0];
 }
 function lastPrice(productId) {
-  const ps = (db().Purchases || []).filter((x) => x.productId === productId && x.pricePaid !== null).sort((a, b) => b.date.localeCompare(a.date));
+  const ps = (db().Purchases || []).filter((x) => x.productId === productId && x.pricePaid !== null).sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
   return ps[0] ? 'last ' + ps[0].pricePaid : null;
 }
 
@@ -700,7 +705,7 @@ const moneyShort = (n) => '₪' + Math.round(Number(n) || 0).toLocaleString('en-
 const monthKey = (dt) => dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0');
 const monthName = (key, short) => new Date(key + '-01T00:00:00').toLocaleString('en-US', short ? { month: 'short' } : { month: 'long', year: 'numeric' });
 const shiftMonth = (key, n) => { const [y, m] = key.split('-').map(Number); return monthKey(new Date(y, m - 1 + n, 1)); };
-const inMonth = (d, key) => (d.Purchases || []).filter((p) => (p.date || '').startsWith(key));
+const inMonth = (d, key) => (d.Purchases || []).filter((p) => String(p.date || '').slice(0, 10).startsWith(key));
 const monthTotal = (d, key) => inMonth(d, key).reduce((s, p) => s + (p.pricePaid || 0), 0);
 let moneyMonth = monthKey(new Date());
 

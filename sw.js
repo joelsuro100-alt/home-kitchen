@@ -1,7 +1,7 @@
 // Service worker: keeps the app's own files on the phone so it opens offline.
 // Data is never cached here; app.js keeps its own copy in local storage.
-const CACHE = 'home-kitchen-v5';
-const SHELL = ['./', './index.html', './styles.css?v=5', './app.js?v=5', './manifest.webmanifest',
+const CACHE = 'home-kitchen-v6';
+const SHELL = ['./', './index.html', './styles.css?v=6', './app.js?v=6', './manifest.webmanifest',
   './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', (e) => {
