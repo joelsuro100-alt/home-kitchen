@@ -7,7 +7,7 @@ const store = {
   set(k, v) { localStorage.setItem(k, JSON.stringify(v)); },
   del(k) { localStorage.removeItem(k); }
 };
-const config = () => store.get('config', { serverUrl: '', key: '' });
+const config = () => store.get('config', { serverUrl: '', key: '' }) || { serverUrl: '', key: '' };
 
 // ===================== Server =====================
 // text/plain avoids the browser's "preflight" request, which Apps Script cannot answer.
@@ -27,7 +27,7 @@ async function api(action, payload = {}) {
 }
 
 // Local copy of all data, used to draw screens instantly and offline.
-const db = () => store.get('cache', { at: null, data: {} }).data;
+const db = () => store.get('cache', { at: null, data: {} })?.data || {};
 function saveDb(data) { store.set('cache', { at: new Date().toISOString(), data }); }
 async function refreshData() { const all = await api('getAll'); saveDb(all); return all; }
 
