@@ -35,6 +35,19 @@
      name in sw.js, or phones keep the cached old files.
    - Joel's data/connection live in localStorage + the
      Google Sheet; never clear them to "fix" a crash.
+   - Receipt import (v9, 2026-12-27): receipt.js holds the
+     parser (pure functions, testable in node). pdf.min.mjs and
+     pdf.worker.min.mjs are pdf.js 6.5.438 (legacy build,
+     Apache-2.0): don't edit them; they load only on #receipt.
+     Saving uses the server 'checkout' action, which needs
+     Code.gs with SCHEMA_VERSION 4 (receiptNames column).
+   - Receipt OCR (v10): Shufersal's digital receipt PDF is a
+     single picture (jsPDF), no text. readReceiptLines() then
+     renders it with pdf.js and runs Tesseract.js 7.0.0
+     (tesseract.min.js, worker.min.js, tesseract-core-*-lstm
+     .wasm.js, heb/eng.traineddata.gz best_int, Apache-2.0).
+     Don't edit those files. Parser fixes OCR slips with
+     weight x price = total arithmetic (receipt.js fixCents).
    - Repo: github.com/joelsuro100-alt/home-kitchen
      Live: joelsuro100-alt.github.io/home-kitchen
    ============================================================ */
@@ -511,7 +524,7 @@ function route() {
 }
 function routeInner() {
   const [page, sub] = (location.hash || '#home').slice(1).split('/');
-  const needsConnection = ['pantry', 'products', 'shop', 'checkout', 'money'].includes(page);
+  const needsConnection = ['pantry', 'products', 'shop', 'checkout', 'money', 'receipt'].includes(page);
   if (needsConnection && !config().key) { location.hash = '#setup'; return; }
   if (page === 'setup') renderSetup();
   else if (page === 'pantry') sub ? renderPantryForm(sub === 'new' ? null : sub) : renderPantry();
@@ -519,6 +532,7 @@ function routeInner() {
   else if (page === 'shop') sub ? renderShopForm(sub === 'new' ? null : sub) : renderShop();
   else if (page === 'checkout') renderCheckout(null);
   else if (page === 'money') sub === 'new' ? renderCheckout('manual') : sub ? renderPurchaseForm(sub) : renderMoney();
+  else if (page === 'receipt') renderReceipt();
   else renderHome();
   showNet();
   window.scrollTo(0, 0);
@@ -554,7 +568,7 @@ function renderShop() {
   const inCart = rows.filter((r) => r.bought).sort(sortFn);
   const low = lowSuggestions();
   $view().innerHTML = `
-    <div class="row-between"><h1>Shopping list</h1><a href="#shop/new" class="btn small">+ Add</a></div>
+    <div class="row-between"><h1>Shopping list</h1><span class="btns"><a href="#receipt" class="btn small secondary">📄 Receipt</a><a href="#shop/new" class="btn small">+ Add</a></span></div>
     ${low.length ? `<button class="secondary wide" id="addLow">Add ${low.length} low or used-up item${low.length > 1 ? 's' : ''} from home</button>` : ''}
     ${toBuy.length ? `<h2>To buy</h2><div class="list">${toBuy.map(shopRow).join('')}</div>` : ''}
     ${inCart.length ? `<h2>In the cart</h2><div class="list">${inCart.map(shopRow).join('')}</div>` : ''}
@@ -775,7 +789,7 @@ function renderMoney() {
   const days = [...new Set(rows.map((x) => x.date))].sort().reverse();
 
   $view().innerHTML = `
-    <div class="row-between"><h1>Money</h1><a href="#money/new" class="btn small">+ Purchase</a></div>
+    <div class="row-between"><h1>Money</h1><span class="btns"><a href="#receipt" class="btn small secondary">📄 Receipt</a><a href="#money/new" class="btn small">+ Purchase</a></span></div>
     <div class="monthnav">
       <button class="secondary" id="prev" aria-label="Previous month">‹</button>
       <span>${esc(monthName(key))}</span>
@@ -879,6 +893,231 @@ function renderPurchaseForm(id) {
   });
   const del = document.getElementById('del');
   del.addEventListener('click', () => { if (!confirmTwice(del, 'Tap again to delete')) return; busy(del, async () => { await mutate('remove', 'Purchases', { id }); toast('Deleted'); location.hash = '#money'; }); });
+}
+
+// ===================== Receipt import (PDF) =====================
+// Reads the PDF on the phone itself (pdf.js): the receipt is never sent anywhere
+// except the lines you approve, which go to your own sheet.
+let receiptState = null; // { fileName, parsed, rows, lines }
+
+let pdfjsPromise = null;
+function loadPdfJs() {
+  if (!pdfjsPromise) {
+    pdfjsPromise = import('./pdf.min.mjs').then((lib) => { lib.GlobalWorkerOptions.workerSrc = './pdf.worker.min.mjs'; return lib; })
+      .catch((err) => { pdfjsPromise = null; throw new Error('Could not load the PDF reader. Check your connection and try again. (' + err.message + ')'); });
+  }
+  return pdfjsPromise;
+}
+
+// ---- Reading text from a receipt ----
+// 1. A PDF with real text (most chains): read the text directly.
+// 2. A PDF that is only a picture (Shufersal's digital receipt) or a photo/screenshot:
+//    read it with OCR (Tesseract, Hebrew + English), also on the phone itself.
+async function readReceiptLines(file, onProgress) {
+  const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+  if (!isPdf) {
+    onProgress('Reading the picture…');
+    const img = await createImageBitmap(file);
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(2, Math.max(1, 1200 / img.width));
+    canvas.width = Math.round(img.width * scale); canvas.height = Math.round(img.height * scale);
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    return window.Receipt.buildLines(await ocrCanvas(canvas, 1, onProgress));
+  }
+  const lib = await loadPdfJs();
+  const doc = await lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+  const items = [];
+  for (let i = 1; i <= doc.numPages; i++) {
+    const tc = await (await doc.getPage(i)).getTextContent();
+    tc.items.forEach((it) => items.push({ str: it.str, x: it.transform[4], y: it.transform[5], w: it.width, h: it.height, page: i }));
+  }
+  if (items.filter((it) => it.str.trim()).length >= 5) return window.Receipt.buildLines(items);
+
+  // No text inside: draw each page and read it with OCR.
+  const words = [];
+  for (let i = 1; i <= doc.numPages; i++) {
+    onProgress(`Reading page ${i} of ${doc.numPages}…`);
+    const page = await doc.getPage(i);
+    const base = page.getViewport({ scale: 1 });
+    let scale = Math.min(3, Math.max(1, 1200 / base.width));
+    if (base.width * base.height * scale * scale > 15e6) scale = Math.sqrt(15e6 / (base.width * base.height)); // phone canvas limit
+    const vp = page.getViewport({ scale });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.floor(vp.width); canvas.height = Math.floor(vp.height);
+    const ctx = canvas.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    words.push(...await ocrCanvas(canvas, i, onProgress));
+  }
+  return window.Receipt.buildLines(words);
+}
+
+let ocrWorkerPromise = null;
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const el = document.createElement('script'); el.src = src; el.onload = resolve;
+    el.onerror = () => reject(new Error('Could not load ' + src + '. Check your connection.'));
+    document.head.appendChild(el);
+  });
+}
+// SIMD makes OCR about twice as fast; older phones get the plain version.
+const hasSimd = () => { try { return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11])); } catch { return false; } };
+let ocrProgress = () => {};
+function getOcrWorker() {
+  if (!ocrWorkerPromise) {
+    ocrWorkerPromise = (async () => {
+      if (!window.Tesseract) await loadScript('./tesseract.min.js');
+      const here = new URL('./', location.href).href;
+      return window.Tesseract.createWorker(['heb', 'eng'], 1, {
+        workerPath: here + 'worker.min.js',
+        corePath: here + (hasSimd() ? 'tesseract-core-simd-lstm.wasm.js' : 'tesseract-core-lstm.wasm.js'),
+        langPath: here.replace(/\/$/, ''),
+        logger: (m) => { if (m.status === 'recognizing text') ocrProgress(`Reading the receipt… ${Math.round(m.progress * 100)}%`); else if (/load/.test(m.status)) ocrProgress('Getting the reader ready (first time takes a little longer)…'); }
+      });
+    })().catch((err) => { ocrWorkerPromise = null; throw err; });
+  }
+  return ocrWorkerPromise;
+}
+async function ocrCanvas(canvas, pageNo, onProgress) {
+  ocrProgress = onProgress;
+  const worker = await getOcrWorker();
+  const { data } = await worker.recognize(canvas, {}, { blocks: true });
+  const words = [];
+  for (const b of data.blocks || []) for (const p of b.paragraphs) for (const l of p.lines) for (const w of l.words) {
+    // OCR measures y downward; the line builder expects PDF-style y (upward).
+    words.push({ str: w.text, x: w.bbox.x0, y: -w.bbox.y0, w: w.bbox.x1 - w.bbox.x0, h: w.bbox.y1 - w.bbox.y0, page: pageNo });
+  }
+  return words;
+}
+
+function renderReceipt() {
+  if (receiptState?.rows) return renderReceiptReview();
+  $view().innerHTML = `
+    <a href="#money" class="back">‹ Money</a>
+    <h1>Add a receipt</h1>
+    <div class="card">
+      <p>Choose the receipt PDF (for example Shufersal's digital receipt) or a clear picture or screenshot of it. The app reads it on this phone, and you check every line before anything is saved. Picture receipts take about 10 to 30 seconds to read.</p>
+      <label class="btn wide filebtn">📄 Choose receipt (PDF or picture)<input type="file" id="file" accept="application/pdf,.pdf,image/*" hidden></label>
+      <div id="status"></div>
+    </div>`;
+  document.getElementById('file').addEventListener('change', async (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    const status = document.getElementById('status');
+    status.className = 'status'; status.textContent = 'Reading the receipt…';
+    try {
+      const lines = await readReceiptLines(file, (msg) => { status.textContent = msg; });
+      const parsed = window.Receipt.parseReceipt(lines);
+      if (!parsed.items.length) {
+        status.className = 'status err';
+        status.innerHTML = lines.length
+          ? `I couldn't find any items in this receipt. Send this receipt to Claude so the reader can learn its layout.<details><summary>Text the app read</summary><pre dir="auto">${esc(lines.join('\n'))}</pre></details>`
+          : 'No text could be read from this file. Try a sharper picture, or the PDF itself.';
+        return;
+      }
+      const products = db().Products || [];
+      const rows = parsed.items.map((it) => {
+        const m = window.Receipt.matchProduct(it, products);
+        return { ...it, include: true, addToHome: true, productName: m ? m.product.name : it.name, how: m ? m.how : 'new',
+          kosherType: '', kosherCertified: true, priority: 'essential' };
+      });
+      receiptState = { fileName: file.name, parsed, rows, lines };
+      renderReceiptReview();
+    } catch (err) {
+      status.className = 'status err'; status.textContent = 'Could not read this PDF: ' + err.message;
+    }
+  });
+}
+
+function receiptRowState(r) {
+  const p = (db().Products || []).find((x) => x.name.trim().toLowerCase() === String(r.productName || '').trim().toLowerCase());
+  return p ? { product: p, isNew: false } : { product: null, isNew: true };
+}
+
+function renderReceiptReview() {
+  const st = receiptState;
+  const products = [...(db().Products || [])].sort((a, b) => a.name.localeCompare(b.name));
+  const included = st.rows.filter((r) => r.include);
+  const sum = included.reduce((s, r) => s + (Number(r.price) || 0), 0);
+  const stores = [...new Set([...storeOptions(), st.parsed.store].filter(Boolean))];
+  const howTag = { barcode: '<span class="tag ok">Matched by barcode</span>', learned: '<span class="tag ok">Matched</span>', name: '<span class="tag ok">Matched</span>', guess: '<span class="tag warn">Best guess, check it</span>' };
+  $view().innerHTML = `
+    <a href="#money" class="back" id="cancel">‹ Cancel</a>
+    <h1>Check the receipt</h1>
+    <div class="card">
+      <div class="grid2">
+        <div><label for="store">Store</label><select id="store">${options(stores, st.parsed.store || lastStore())}</select></div>
+        <div><label for="date">Date</label><input id="date" type="date" value="${esc(st.parsed.date || todayStr())}" required></div>
+      </div>
+      <p class="hint">${st.rows.length} items found in ${esc(st.fileName)}.
+        ${st.parsed.total !== null ? (Math.abs(st.parsed.total - st.parsed.itemsTotal) < 0.05 ? `✓ Adds up to the receipt total, ${money(st.parsed.total)}.` : `⚠ The receipt total is ${money(st.parsed.total)}, but the lines found add up to ${money(st.parsed.itemsTotal)}. Check for missing or extra lines.`) : ''}</p>
+    </div>
+    <datalist id="prodlist">${products.map((x) => `<option value="${esc(x.name)}"></option>`).join('')}</datalist>
+    <div class="list">${st.rows.map((r, i) => {
+      const s = receiptRowState(r);
+      return `
+      <div class="item col${r.include ? '' : ' off'}" data-row="${i}">
+        <label class="check top"><input type="checkbox" data-f="include"${r.include ? ' checked' : ''}> <span class="raw" dir="auto">${esc(r.raw)}</span></label>
+        ${r.include ? `
+        <label>Product <input data-f="productName" list="prodlist" value="${esc(r.productName)}" dir="auto" autocomplete="off"></label>
+        <div class="item-meta">${s.isNew ? '<span class="tag">New product</span>' : (r.how === 'guess' && r.productName === s.product.name ? howTag.guess : howTag[r.how] || howTag.name) + ' ' + kosherBadge(s.product)}${r.discount ? ` <span class="tag">Includes ${money(r.discount)} discount</span>` : ''}</div>
+        ${s.isNew ? `
+          <div class="newprod">
+            <div class="kosher-mini">${['meat', 'dairy', 'parve'].map((k) => `<label class="radio ${k}"><input type="radio" name="kt-${i}" data-f="kosherType" value="${k}"${r.kosherType === k ? ' checked' : ''}> ${KOSHER[k]}</label>`).join('')}</div>
+            <label class="check"><input type="checkbox" data-f="kosherCertified"${r.kosherCertified ? ' checked' : ''}> Has a kosher certification</label>
+            <select data-f="priority">${[['essential', 'Essential'], ['optional', 'Optional']].map(([v, t]) => `<option value="${v}"${r.priority === v ? ' selected' : ''}>${t}</option>`).join('')}</select>
+          </div>` : ''}
+        <div class="grid3">
+          <label>Qty<input type="number" inputmode="decimal" min="0" step="any" data-f="quantity" value="${esc(r.quantity)}"></label>
+          <label>Unit<select data-f="unit">${options(UNITS, r.unit)}</select></label>
+          <label>₪ total<input type="number" inputmode="decimal" min="0" step="0.01" data-f="price" value="${esc(r.price ?? '')}"></label>
+        </div>
+        <label class="check"><input type="checkbox" data-f="addToHome"${r.addToHome ? ' checked' : ''}> Add to At home</label>` : ''}
+      </div>`;
+    }).join('')}</div>
+    <div class="card total">Saving ${included.length} items: <b>${money(sum)}</b></div>
+    <button class="wide" id="save">Save to At home and Money</button>`;
+
+  // Keep edits in receiptState; redraw only when the shape of a row changes.
+  $view().querySelectorAll('[data-row]').forEach((rowEl) => {
+    const r = st.rows[Number(rowEl.dataset.row)];
+    rowEl.querySelectorAll('[data-f]').forEach((el) => {
+      const f = el.dataset.f;
+      const ev = el.type === 'checkbox' || el.type === 'radio' || el.tagName === 'SELECT' ? 'change' : 'input';
+      el.addEventListener(ev, () => {
+        const before = receiptRowState(r).isNew;
+        r[f] = el.type === 'checkbox' ? el.checked : el.value;
+        if (f === 'productName') r.how = 'name';
+        const redraw = f === 'include' || (f === 'productName' && receiptRowState(r).isNew !== before) || f === 'price';
+        if (redraw) { const y = window.scrollY; const focusF = f; renderReceiptReview(); window.scrollTo(0, y);
+          if (focusF === 'productName' || focusF === 'price') { const n = $view().querySelector(`[data-row="${rowEl.dataset.row}"] [data-f="${focusF}"]`); if (n) { n.focus(); const v = n.value; if (n.type !== 'number') n.setSelectionRange(v.length, v.length); } } }
+      });
+    });
+  });
+  document.getElementById('store').addEventListener('change', (e) => { st.parsed.store = e.target.value; });
+  document.getElementById('date').addEventListener('change', (e) => { st.parsed.date = e.target.value; });
+  document.getElementById('cancel').addEventListener('click', () => { receiptState = null; });
+
+  const save = document.getElementById('save');
+  save.addEventListener('click', () => busy(save, async () => {
+    const rows = st.rows.filter((r) => r.include);
+    if (!rows.length) throw new Error('Tick at least one line to save.');
+    const items = rows.map((r) => {
+      const s = receiptRowState(r);
+      const base = { quantity: r.quantity, unit: r.unit, pricePaid: r.price === '' || r.price === null ? '' : r.price, addToHome: r.addToHome, receiptName: r.name, barcode: r.barcode || '' };
+      if (!s.isNew) return { ...base, productId: s.product.id };
+      const name = String(r.productName || '').trim();
+      if (!name) throw new Error('One line has no product name.');
+      if (!r.kosherType) throw new Error(`Choose meat, dairy or parve for "${name}".`);
+      if (r.kosherType === 'meat' && !r.kosherCertified) throw new Error(`"${name}" is meat without a kosher certification, so it can't be saved. Untick that line instead.`);
+      return { ...base, newProduct: { name, kosherType: r.kosherType, kosherCertified: r.kosherCertified, isFish: false, priority: r.priority, foodGroup: '' } };
+    });
+    const all = await api('checkout', { store: document.getElementById('store').value, date: document.getElementById('date').value, items });
+    saveDb(all);
+    const newOnes = items.filter((x) => x.newProduct).length;
+    receiptState = null;
+    toast(`Receipt saved: ${items.length} items${newOnes ? `, ${newOnes} new products (check their details in Products)` : ''}.`);
+    moneyMonth = String(document.getElementById('date').value).slice(0, 7) || moneyMonth;
+    location.hash = '#money';
+  }));
 }
 
 // Start only after every screen and helper above is defined.
