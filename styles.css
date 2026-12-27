@@ -150,3 +150,25 @@ label.check.top { margin: 0; align-items: flex-start; }
 .kosher-mini label.radio { min-width: 0; padding: 8px 4px; font-size: 14px; }
 label.filebtn { cursor: pointer; margin-top: 14px; }
 details pre { white-space: pre-wrap; font-size: 12px; max-height: 260px; overflow: auto; background: #fff; padding: 8px; border-radius: 8px; }
+
+/* ---------- Receipt review bubbles (v11) ---------- */
+.rcpt-count { margin: 16px 2px 4px; font-weight: 600; color: var(--muted); font-size: 14px; }
+.bubble { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 14px; margin-top: 12px;
+  box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+.bubble.needs { border: 2px solid #e2b23c; }
+.bubble.off { opacity: .6; background: var(--bg); box-shadow: none; }
+.bubble-head { display: flex; align-items: center; gap: 12px; }
+.bubble .num { flex: none; width: 34px; height: 34px; border-radius: 50%; background: var(--green); color: #fff;
+  display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 15px; font-variant-numeric: tabular-nums; }
+.bubble.off .num { background: #b9c2bd; }
+.bubble-title { flex: 1; min-width: 0; }
+.bubble-title .small { font-variant-numeric: tabular-nums; }
+.bubble .item-meta { margin-top: 10px; }
+.bubble label.field { display: block; margin: 10px 0 0; font-size: 13px; font-weight: 500; color: var(--muted); }
+.bubble label.field input { margin-top: 2px; }
+.switch { flex: none; display: flex; align-items: center; gap: 6px; margin: 0; font-size: 14px; font-weight: 600; color: var(--green); }
+.switch input { width: 22px; height: 22px; accent-color: var(--green); }
+.bubble.off .switch { color: var(--muted); }
+.strong { font-weight: 600; margin-bottom: 6px; }
+details.rawline { margin-top: 10px; font-size: 13px; color: var(--muted); }
+details.rawline div { margin-top: 4px; overflow-wrap: anywhere; }

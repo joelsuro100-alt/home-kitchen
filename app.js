@@ -41,6 +41,10 @@
      Apache-2.0): don't edit them; they load only on #receipt.
      Saving uses the server 'checkout' action, which needs
      Code.gs with SCHEMA_VERSION 4 (receiptNames column).
+   - v11: server reports serverVersion (= SCHEMA_VERSION) in
+     ping/getAll; app warns when it's below SERVER_NEEDED, since
+     Code.gs is updated by hand and can lag (2026-12-27 crash:
+     "Product not found: undefined" = old Code.gs, no newProduct).
    - Receipt OCR (v10): Shufersal's digital receipt PDF is a
      single picture (jsPDF), no text. readReceiptLines() then
      renders it with pdf.js and runs Tesseract.js 7.0.0
@@ -107,7 +111,7 @@ function toast(msg, isError) {
   let el = document.getElementById('toast');
   if (!el) { el = document.createElement('div'); el.id = 'toast'; document.body.appendChild(el); }
   el.textContent = msg; el.className = 'toast show' + (isError ? ' err' : '');
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => { el.className = 'toast'; }, isError ? 4500 : 2200);
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { el.className = 'toast'; }, isError ? Math.max(4500, msg.length * 70) : 2200);
 }
 
 function showNet() { document.getElementById('net').textContent = navigator.onLine ? '' : 'Offline'; }
@@ -149,6 +153,7 @@ function renderHome() {
     <p class="muted" id="synced">${connected ? (c?.at ? 'Last synced ' + new Date(c.at).toLocaleString() : 'Connected.') : 'Welcome! Connect to your household sheet to begin.'}</p>
     ${connected ? '' : '<a href="#setup" class="btn">Connect</a>'}
     ${installHint()}
+    ${connected && c?.at && (d.serverVersion || 0) < SERVER_NEEDED ? '<div class="banner">⚙ The server code in your Google Sheet needs updating. Paste the new Code.gs in Apps Script and deploy a new version (see SETUP.md).</div>' : ''}
     ${connected && (expiring || low) ? `<a href="#pantry" class="banner link">${expiring ? `⏰ ${expiring} item${expiring > 1 ? 's' : ''} expiring within 3 days. ` : ''}${low ? `📉 ${low} item${low > 1 ? 's' : ''} running low.` : ''}</a>` : ''}
     <div class="tiles">
       ${FEATURES.map((f) => f.href && connected
@@ -1027,6 +1032,29 @@ function renderReceipt() {
   });
 }
 
+function updateBubbleHead(rowEl, r) {
+  const t = rowEl.querySelector('.bubble-title');
+  if (!t) return;
+  t.querySelector('.item-name').textContent = r.productName || r.name;
+  t.querySelector('.small').textContent = `${fmtQty(Number(r.quantity))} ${r.unit} · ${r.price === '' || r.price === null ? 'no price' : money(r.price)}`;
+}
+function updateReceiptTotal() {
+  const inc = receiptState.rows.filter((r) => r.include);
+  const el = document.getElementById('rtotal');
+  if (el) el.innerHTML = `Saving ${inc.length} items: <b>${money(inc.reduce((s, r) => s + (Number(r.price) || 0), 0))}</b>`;
+  const c = $view().querySelector('.rcpt-count');
+  if (c) c.textContent = `${receiptState.rows.length} items on the receipt · ${inc.length} will be saved`;
+}
+
+// The server code lives in the Google Sheet and is updated by hand, so it can fall behind the app.
+const SERVER_NEEDED = 4;
+const SERVER_HELP = 'The server code in your Google Sheet is older than the app, so this can\'t be saved yet. Nothing was saved. To fix: open the sheet, Extensions > Apps Script, paste in the new Code.gs, Save, then Deploy > Manage deployments > pencil > Version: New version > Deploy. Then try again.';
+async function ensureServer(min) {
+  if ((db().serverVersion || 0) >= min) return;
+  await refreshData();
+  if ((db().serverVersion || 0) < min) throw new Error(SERVER_HELP);
+}
+
 function receiptRowState(r) {
   const p = (db().Products || []).find((x) => x.name.trim().toLowerCase() === String(r.productName || '').trim().toLowerCase());
   return p ? { product: p, isNew: false } : { product: null, isNew: true };
@@ -1051,16 +1079,26 @@ function renderReceiptReview() {
         ${st.parsed.total !== null ? (Math.abs(st.parsed.total - st.parsed.itemsTotal) < 0.05 ? `✓ Adds up to the receipt total, ${money(st.parsed.total)}.` : `⚠ The receipt total is ${money(st.parsed.total)}, but the lines found add up to ${money(st.parsed.itemsTotal)}. Check for missing or extra lines.`) : ''}</p>
     </div>
     <datalist id="prodlist">${products.map((x) => `<option value="${esc(x.name)}"></option>`).join('')}</datalist>
-    <div class="list">${st.rows.map((r, i) => {
+    <div class="rcpt-count">${st.rows.length} items on the receipt · ${included.length} will be saved</div>
+    ${st.rows.map((r, i) => {
       const s = receiptRowState(r);
+      const tag = s.isNew ? '<span class="tag">New product</span>' : (r.how === 'guess' && r.productName === s.product.name ? howTag.guess : howTag[r.how] || howTag.name);
       return `
-      <div class="item col${r.include ? '' : ' off'}" data-row="${i}">
-        <label class="check top"><input type="checkbox" data-f="include"${r.include ? ' checked' : ''}> <span class="raw" dir="auto">${esc(r.raw)}</span></label>
+      <section class="bubble${r.include ? '' : ' off'}${s.isNew && r.include && !r.kosherType ? ' needs' : ''}" data-row="${i}" aria-label="Item ${i + 1} of ${st.rows.length}">
+        <header class="bubble-head">
+          <span class="num" aria-hidden="true">${i + 1}</span>
+          <div class="bubble-title">
+            <div class="item-name" dir="auto">${esc(r.productName || r.name)}</div>
+            <div class="muted small">${esc(fmtQty(Number(r.quantity)))} ${esc(r.unit)} · ${r.price === '' || r.price === null ? 'no price' : money(r.price)}</div>
+          </div>
+          <label class="switch" title="Include this item"><input type="checkbox" data-f="include"${r.include ? ' checked' : ''}><span>${r.include ? 'Save' : 'Skip'}</span></label>
+        </header>
         ${r.include ? `
-        <label>Product <input data-f="productName" list="prodlist" value="${esc(r.productName)}" dir="auto" autocomplete="off"></label>
-        <div class="item-meta">${s.isNew ? '<span class="tag">New product</span>' : (r.how === 'guess' && r.productName === s.product.name ? howTag.guess : howTag[r.how] || howTag.name) + ' ' + kosherBadge(s.product)}${r.discount ? ` <span class="tag">Includes ${money(r.discount)} discount</span>` : ''}</div>
+        <div class="item-meta">${tag} ${s.isNew ? '' : kosherBadge(s.product)}${r.discount ? ` <span class="tag">Includes ${money(r.discount)} discount</span>` : ''}${r.estimated ? ' <span class="tag warn">Amount worked out, check it</span>' : ''}</div>
+        <label class="field">Product <input data-f="productName" list="prodlist" value="${esc(r.productName)}" dir="auto" autocomplete="off"></label>
         ${s.isNew ? `
           <div class="newprod">
+            <div class="small strong">Kosher type for this new product</div>
             <div class="kosher-mini">${['meat', 'dairy', 'parve'].map((k) => `<label class="radio ${k}"><input type="radio" name="kt-${i}" data-f="kosherType" value="${k}"${r.kosherType === k ? ' checked' : ''}> ${KOSHER[k]}</label>`).join('')}</div>
             <label class="check"><input type="checkbox" data-f="kosherCertified"${r.kosherCertified ? ' checked' : ''}> Has a kosher certification</label>
             <select data-f="priority">${[['essential', 'Essential'], ['optional', 'Optional']].map(([v, t]) => `<option value="${v}"${r.priority === v ? ' selected' : ''}>${t}</option>`).join('')}</select>
@@ -1070,10 +1108,11 @@ function renderReceiptReview() {
           <label>Unit<select data-f="unit">${options(UNITS, r.unit)}</select></label>
           <label>₪ total<input type="number" inputmode="decimal" min="0" step="0.01" data-f="price" value="${esc(r.price ?? '')}"></label>
         </div>
-        <label class="check"><input type="checkbox" data-f="addToHome"${r.addToHome ? ' checked' : ''}> Add to At home</label>` : ''}
-      </div>`;
-    }).join('')}</div>
-    <div class="card total">Saving ${included.length} items: <b>${money(sum)}</b></div>
+        <label class="check"><input type="checkbox" data-f="addToHome"${r.addToHome ? ' checked' : ''}> Add to At home</label>
+        <details class="rawline"><summary>What the receipt says</summary><div dir="auto">${esc(r.raw)}</div></details>` : `<p class="muted small">Skipped. Tap Save to include it again.</p>`}
+      </section>`;
+    }).join('')}
+    <div class="card total" id="rtotal">Saving ${included.length} items: <b>${money(sum)}</b></div>
     <button class="wide" id="save">Save to At home and Money</button>`;
 
   // Keep edits in receiptState; redraw only when the shape of a row changes.
@@ -1086,7 +1125,8 @@ function renderReceiptReview() {
         const before = receiptRowState(r).isNew;
         r[f] = el.type === 'checkbox' ? el.checked : el.value;
         if (f === 'productName') r.how = 'name';
-        const redraw = f === 'include' || (f === 'productName' && receiptRowState(r).isNew !== before) || f === 'price';
+        const redraw = f === 'include' || f === 'kosherType' || (f === 'productName' && receiptRowState(r).isNew !== before);
+        if (!redraw) { updateBubbleHead(rowEl, r); updateReceiptTotal(); }
         if (redraw) { const y = window.scrollY; const focusF = f; renderReceiptReview(); window.scrollTo(0, y);
           if (focusF === 'productName' || focusF === 'price') { const n = $view().querySelector(`[data-row="${rowEl.dataset.row}"] [data-f="${focusF}"]`); if (n) { n.focus(); const v = n.value; if (n.type !== 'number') n.setSelectionRange(v.length, v.length); } } }
       });
@@ -1110,7 +1150,10 @@ function renderReceiptReview() {
       if (r.kosherType === 'meat' && !r.kosherCertified) throw new Error(`"${name}" is meat without a kosher certification, so it can't be saved. Untick that line instead.`);
       return { ...base, newProduct: { name, kosherType: r.kosherType, kosherCertified: r.kosherCertified, isFish: false, priority: r.priority, foodGroup: '' } };
     });
-    const all = await api('checkout', { store: document.getElementById('store').value, date: document.getElementById('date').value, items });
+    await ensureServer(SERVER_NEEDED);
+    let all;
+    try { all = await api('checkout', { store: document.getElementById('store').value, date: document.getElementById('date').value, items }); }
+    catch (err) { throw /Product not found: undefined/.test(err.message) ? new Error(SERVER_HELP) : err; }
     saveDb(all);
     const newOnes = items.filter((x) => x.newProduct).length;
     receiptState = null;
